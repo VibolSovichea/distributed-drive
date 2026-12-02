@@ -32,5 +32,3 @@ token.json
 *.swp
 .DS_Store
 
-# Docs
-/docs

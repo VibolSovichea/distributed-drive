@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   verify:
-    name: Verify
+    name: Verify (linux/amd64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -27,27 +27,81 @@ jobs:
           # most of the difference in a Go job's wall time.
           cache: true
 
-      - name: Check formatting
-        run: make fmt-check
+      - name: Check formatting, vet, and unit tests
+        run: make check
 
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test with the race detector
+      - name: Test with the race detector (default build)
         # The service is concurrent by design, so the race detector is part of
         # the gate rather than an occasional extra run.
         run: go test -race -covermode=atomic -coverprofile=coverage.txt ./...
+
+      - name: Test with the race detector (gdrive build)
+        run: go test -tags gdrive -race ./...
 
       - name: Coverage summary
         run: go tool cover -func=coverage.txt | tail -n 1
 
       - name: Build
-        run: go build -trimpath -o bin/distributed-drive ./cmd/server
+        run: make build
 
       - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.13.0
           args: --issues-exit-code=0
+
+  cross-build:
+    name: Cross-build (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build default binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o bin/distributed-drive-${{ matrix.goarch }} ./cmd/server
+
+      - name: Build gdrive binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: go build -tags gdrive -trimpath -o bin/distributed-drive-gdrive-${{ matrix.goarch }} ./cmd/server
+
+  arm64-test:
+    name: Test (linux/arm64, qemu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-qemu-action@v3
+
+      - name: Run the gate in an arm64 container
+        # GitHub's hosted runners are amd64, so arm64 tests run under QEMU.
+        # Building the arm64 image already proves it compiles; this proves the
+        # tests pass on the target architecture too.
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD":/src -w /src \
+            golang:1.26 \
+            bash -lc 'set -euo pipefail
+              go vet ./...
+              go test -race ./...
+              go test -tags gdrive -race ./...'
 
   docker:
     name: Docker image

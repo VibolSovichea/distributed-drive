@@ -1,3 +1,5 @@
+//go:build gdrive
+
 package gdrive
 
 import (

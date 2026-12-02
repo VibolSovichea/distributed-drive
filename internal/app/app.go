@@ -17,7 +17,6 @@ import (
 	"github.com/VibolSovichea/distributed-drive/internal/db"
 	"github.com/VibolSovichea/distributed-drive/internal/db/migrate"
 	"github.com/VibolSovichea/distributed-drive/internal/factory"
-	"github.com/VibolSovichea/distributed-drive/internal/gdrive"
 	"github.com/VibolSovichea/distributed-drive/internal/logging"
 	"github.com/VibolSovichea/distributed-drive/internal/metadata"
 	metastoresqlite "github.com/VibolSovichea/distributed-drive/internal/metadata/sqlite"
@@ -98,7 +97,7 @@ func (a *App) buildStorageServices() (node.Service, *authflow.Service, error) {
 		GoogleClientID:     a.cfg.Storage.GoogleClientID,
 		GoogleClientSecret: a.cfg.Storage.GoogleClientSecret,
 		GoogleRedirectURI:  a.cfg.Storage.GoogleRedirectURI,
-		TokenKey:           gdrive.KeyFromSecret(a.cfg.Storage.TokenEncryptionKey),
+		TokenKey:           factory.TokenKeyFromSecret(a.cfg.Storage.TokenEncryptionKey),
 		TokenDir:           a.cfg.Storage.TokenDir,
 		LocalRoot:          a.cfg.Storage.LocalNodeRoot,
 		Logger:             a.logger,
