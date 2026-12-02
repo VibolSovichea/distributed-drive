@@ -35,6 +35,7 @@ func TestLoadFromOverrides(t *testing.T) {
 		"DD_DATABASE_BUSY_TIMEOUT":   "2s",
 		"DD_DATABASE_MAX_OPEN_CONNS": "8",
 		"DD_MIGRATE_ON_START":        "false",
+		"DD_S3_ADDR":                 "127.0.0.1:9100",
 		"DD_S3_REGION":               "eu-west-1",
 		"DD_S3_ACCESS_KEY_MASTER":    strings.Repeat("m", 32),
 		"DD_LOG_LEVEL":               "debug",
@@ -72,6 +73,9 @@ func TestLoadFromOverrides(t *testing.T) {
 	}
 	if got.Database.MigrateOnOpen {
 		t.Error("Database.MigrateOnOpen = true, want false")
+	}
+	if got.S3.Addr != "127.0.0.1:9100" {
+		t.Errorf("S3.Addr = %q, want %q", got.S3.Addr, "127.0.0.1:9100")
 	}
 	if got.S3.Region != "eu-west-1" {
 		t.Errorf("S3.Region = %q, want %q", got.S3.Region, "eu-west-1")
@@ -160,6 +164,11 @@ func TestLoadFromReportsInvalidValues(t *testing.T) {
 			wantSub: "DD_HTTP_WRITE_TIMEOUT",
 		},
 		{
+			name:    "empty S3 address",
+			envs:    map[string]string{"DD_S3_ADDR": "  "},
+			wantSub: "DD_S3_ADDR",
+		},
+		{
 			name:    "empty S3 region",
 			envs:    map[string]string{"DD_S3_REGION": "  "},
 			wantSub: "DD_S3_REGION",
@@ -222,7 +231,7 @@ func TestLoadReadsProcessEnvironment(t *testing.T) {
 func TestConfigStringRendersEverySection(t *testing.T) {
 	got := Defaults().String()
 
-	for _, want := range []string{"http{", "database{", "s3{", "logging{", ":8080", "distributed-drive.db", "us-east-1"} {
+	for _, want := range []string{"http{", "database{", "s3{", "logging{", ":8080", ":9000", "distributed-drive.db", "us-east-1"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("String() = %q, want it to contain %q", got, want)
 		}

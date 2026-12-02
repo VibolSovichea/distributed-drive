@@ -165,6 +165,57 @@ func TestRunOnAnUnusableAddressFails(t *testing.T) {
 	}
 }
 
+func TestS3HandlerOnlyExistsWhenTheMasterKeyIsSet(t *testing.T) {
+	withoutKey, err := New(t.Context(), testConfig(t), discardLogger())
+	if err != nil {
+		t.Fatalf("New() without a master key error = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = withoutKey.Close() })
+	if withoutKey.S3Handler() != nil {
+		t.Error("S3Handler() is non-nil without DD_S3_ACCESS_KEY_MASTER")
+	}
+
+	cfg := testConfig(t)
+	cfg.S3.Addr = "127.0.0.1:0"
+	cfg.S3.AccessKeyMaster = strings.Repeat("m", 32)
+
+	withKey, err := New(t.Context(), cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("New() with a master key error = %v, want nil", err)
+	}
+	t.Cleanup(func() { _ = withKey.Close() })
+	if withKey.S3Handler() == nil {
+		t.Error("S3Handler() is nil with DD_S3_ACCESS_KEY_MASTER set")
+	}
+}
+
+func TestRunWithS3EnabledDrainsBothListeners(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.S3.Addr = "127.0.0.1:0"
+	cfg.S3.AccessKeyMaster = strings.Repeat("m", 32)
+
+	application, err := New(t.Context(), cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() { errCh <- application.Run(ctx) }()
+
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil after a clean shutdown", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run() did not return after the context was cancelled")
+	}
+}
+
 func TestStoreIsReachableAfterStartup(t *testing.T) {
 	application, err := New(t.Context(), testConfig(t), discardLogger())
 	if err != nil {

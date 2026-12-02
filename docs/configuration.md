@@ -43,8 +43,14 @@ count, so a shutdown log reads correctly at a glance.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `DD_S3_ADDR` | `:9000` | The S3 API listener. It is separate from the admin listener (ADR-05), so each can be firewalled independently. |
 | `DD_S3_REGION` | `us-east-1` | The region a request's credential scope must use. A mismatch is rejected as `AuthorizationHeaderMalformed` (ADR-07). |
 | `DD_S3_ACCESS_KEY_MASTER` | *(none)* | Encrypts issued access-key secrets at rest (ADR-01). 32+ bytes when set, never defaulted. Required by the S3 listener and by `dd adm`. |
+
+The S3 listener starts only when `DD_S3_ACCESS_KEY_MASTER` is set; without it
+the admin API still runs and the startup log says the S3 API is disabled. This
+keeps `make run` working with no setup while still refusing to serve requests
+that could never be authenticated.
 
 **The access-key master key has no default and must be at least 32 bytes.** It
 does not have to be base64; any 32-byte-or-longer string works, and

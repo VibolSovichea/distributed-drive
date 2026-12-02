@@ -53,6 +53,8 @@ func (s StorageConfig) AnyProviderEnabled() bool {
 }
 
 type S3Config struct {
+	Addr string
+
 	Region string
 
 	AccessKeyMaster string
@@ -92,6 +94,7 @@ func Defaults() Config {
 			TokenDir: filepath.Join("data", "tokens"),
 		},
 		S3: S3Config{
+			Addr:   ":9000",
 			Region: "us-east-1",
 		},
 		Logging: LoggingConfig{
@@ -166,6 +169,7 @@ func loadFrom(lookup lookupFunc) (Config, error) {
 	str("STORAGE_GOOGLE_REDIRECT_URI", &cfg.Storage.GoogleRedirectURI)
 	str("STORAGE_LOCAL_NODE_ROOT", &cfg.Storage.LocalNodeRoot)
 
+	str("S3_ADDR", &cfg.S3.Addr)
 	str("S3_REGION", &cfg.S3.Region)
 	str("S3_ACCESS_KEY_MASTER", &cfg.S3.AccessKeyMaster)
 
@@ -217,6 +221,10 @@ func (c Config) validate() []error {
 			EnvPrefix, c.Logging.Format))
 	}
 
+	if c.S3.Addr == "" {
+		errs = append(errs, fmt.Errorf("%sS3_ADDR: must not be empty", EnvPrefix))
+	}
+
 	switch {
 	case c.S3.Region == "":
 		errs = append(errs, fmt.Errorf("%sS3_REGION: must not be empty", EnvPrefix))
@@ -253,14 +261,14 @@ func (c Config) String() string {
 		"http{addr:%s read_timeout:%s write_timeout:%s idle_timeout:%s shutdown_timeout:%s} "+
 			"database{path:%s busy_timeout:%s max_open_conns:%d migrate_on_open:%t} "+
 			"storage{token_dir:%s token_key:%t google:%t google_redirect:%q local_root:%q} "+
-			"s3{region:%s master_key:%t} "+
+			"s3{addr:%s region:%s master_key:%t} "+
 			"logging{level:%s format:%s}",
 		c.HTTP.Addr, c.HTTP.ReadTimeout, c.HTTP.WriteTimeout,
 		c.HTTP.IdleTimeout, c.HTTP.ShutdownTimeout,
 		c.Database.Path, c.Database.BusyTimeout, c.Database.MaxOpenConns, c.Database.MigrateOnOpen,
 		c.Storage.TokenDir, strings.TrimSpace(c.Storage.TokenEncryptionKey) != "",
 		c.Storage.GoogleEnabled(), c.Storage.GoogleRedirectURI, c.Storage.LocalNodeRoot,
-		c.S3.Region, c.S3.AccessKeyMaster != "",
+		c.S3.Addr, c.S3.Region, c.S3.AccessKeyMaster != "",
 		c.Logging.Level, c.Logging.Format,
 	)
 }
