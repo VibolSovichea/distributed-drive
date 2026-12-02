@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 )
 
@@ -29,13 +30,6 @@ func TestPlanAgreesWithTheSplitter(t *testing.T) {
 				l, err := Plan(total, stripeSize, k)
 				if err != nil {
 					t.Fatalf("Plan: %v", err)
-				}
-
-				if got, want := l.DataShardCount(), int((total+stripeSize-1)/stripeSize); total > 0 && got != want {
-					t.Errorf("DataShardCount() = %d, want %d", got, want)
-				}
-				if total == 0 && l.DataShardCount() != 0 {
-					t.Errorf("DataShardCount() = %d, want 0 for an empty file", l.DataShardCount())
 				}
 
 				payload := make([]byte, total)
@@ -106,8 +100,8 @@ func TestPlanStripeBoundaries(t *testing.T) {
 	}{
 		{name: "empty", total: 0, wantStripe: 0, wantInLast: 0},
 		{name: "one byte", total: 1, wantStripe: 1, wantInLast: 1},
-		{name: "one shard", total: stripeSize, wantStripe: 1, wantInLast: 1},
-		{name: "one byte over a shard", total: stripeSize + 1, wantStripe: 1, wantInLast: 2},
+		{name: "one chunk", total: stripeSize, wantStripe: 1, wantInLast: 4},
+		{name: "one byte over a chunk", total: stripeSize + 1, wantStripe: 1, wantInLast: 4},
 		{name: "a full stripe minus one", total: per - 1, wantStripe: 1, wantInLast: k},
 		{name: "exactly one stripe", total: per, wantStripe: 1, wantInLast: k},
 		{name: "one byte over a stripe", total: per + 1, wantStripe: 2, wantInLast: 1},
@@ -232,7 +226,7 @@ func TestAnEvenlyDividingFileHasNoShortShard(t *testing.T) {
 	}
 }
 
-func TestParityShardsAreAlwaysFullWidth(t *testing.T) {
+func TestParityShardsUseTheirStripeWidth(t *testing.T) {
 	t.Parallel()
 
 	const k = 4
@@ -243,8 +237,15 @@ func TestParityShardsAreAlwaysFullWidth(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Plan(%d): %v", total, err)
 		}
-		if got := l.ParityShardSize(); got != stripeSize {
-			t.Errorf("Plan(%d).ParityShardSize() = %d, want %d", total, got, stripeSize)
+		for stripe := range l.Stripes {
+			want := stripeSize
+			if stripe == l.Stripes-1 {
+				want = l.TailShardLen
+			}
+			if got := l.ParityShardSize(stripe); got != want {
+				t.Errorf("Plan(%d).ParityShardSize(%d) = %d, want %d",
+					total, stripe, got, want)
+			}
 		}
 	}
 }
@@ -267,7 +268,7 @@ func TestStripeOfWalksStripesInOrder(t *testing.T) {
 		{0, 0}, {0, 1}, {0, 2}, {0, 3},
 		{1, 0}, {1, 1}, {1, 2}, {1, 3},
 		{2, 0}, {2, 1}, {2, 2}, {2, 3},
-		{3, 0}, {3, 1},
+		{3, 0}, {3, 1}, {3, 2}, {3, 3},
 	}
 	if got := l.DataShardCount(); got != len(want) {
 		t.Fatalf("DataShardCount() = %d, want %d", got, len(want))
@@ -343,5 +344,159 @@ func TestLayoutOfOneChunkIsASingleStripe(t *testing.T) {
 	}
 	if got := l.DataShardSize(0, 0); got != stripeSize {
 		t.Errorf("DataShardSize(0, 0) = %d, want %d", got, stripeSize)
+	}
+}
+
+func TestSmallTailsShrinkToABlockBoundary(t *testing.T) {
+	t.Parallel()
+
+	const k = 4
+
+	l, err := Plan(1, stripeSize, k)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if l.TailShardLen != BlockSize {
+		t.Errorf("TailShardLen = %d, want the %d block", l.TailShardLen, BlockSize)
+	}
+	if l.DataInLast != 1 {
+		t.Errorf("DataInLast = %d, want 1", l.DataInLast)
+	}
+	if got := l.LastDataShardSize(); got != 1 {
+		t.Errorf("LastDataShardSize() = %d, want 1", got)
+	}
+
+	l, err = Plan(stripeSize, stripeSize, k)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if want := stripeSize / int64(k); l.TailShardLen != want {
+		t.Errorf("TailShardLen = %d, want %d", l.TailShardLen, want)
+	}
+	if l.DataInLast != k {
+		t.Errorf("DataInLast = %d, want %d", l.DataInLast, k)
+	}
+}
+
+func TestFinalStripePaddingStaysWithinOneBlockPerDataShard(t *testing.T) {
+	t.Parallel()
+
+	chunk := int64(16 << 10)
+	totals := []int64{
+		0, 1, BlockSize - 1, BlockSize, BlockSize + 1,
+		chunk - 1, chunk, chunk + 1,
+		2*chunk + 1, 3*chunk + 7, 4*chunk - 1, 4 * chunk, 4*chunk + 1,
+		9*chunk + 3,
+	}
+
+	for _, total := range totals {
+		for k := 1; k <= 8; k++ {
+			for m := 0; m <= 3; m++ {
+				t.Run(fmt.Sprintf("total=%d/k=%d/m=%d", total, k, m), func(t *testing.T) {
+					t.Parallel()
+
+					l, err := Plan(total, chunk, k)
+					if err != nil {
+						t.Fatalf("Plan: %v", err)
+					}
+
+					var dataStored, parityOverhead int64
+					for stripe := range l.Stripes {
+						width := l.StripeShardLen(stripe)
+						dataStored += int64(k) * width
+						parityOverhead += int64(m) * width
+					}
+
+					padding := dataStored - total
+					if padding < 0 {
+						t.Fatalf("data stored %d is less than the %d bytes of the file",
+							dataStored, total)
+					}
+					if limit := int64(k) * BlockSize; padding > limit {
+						t.Errorf("data padding = %d, want at most %d", padding, limit)
+					}
+					if got, bound := dataStored+parityOverhead,
+						total+int64(k)*BlockSize+parityOverhead; got > bound {
+						t.Errorf("padded total = %d, want at most %d", got, bound)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAPlannedSplitterRejectsATruncatedSource(t *testing.T) {
+	t.Parallel()
+
+	l, err := Plan(stripeSize, stripeSize, 4)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	s, err := l.Splitter()
+	if err != nil {
+		t.Fatalf("Splitter: %v", err)
+	}
+
+	short := make([]byte, stripeSize-1)
+	r := bytes.NewReader(short)
+	for {
+		_, err := s.Next(r)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			t.Fatal("a short source produced a clean EOF")
+		}
+		if !strings.Contains(err.Error(), "expects") {
+			t.Errorf("Next() = %v, want it to report the short shard", err)
+		}
+		return
+	}
+}
+
+func TestFinalStripePaddingBoundAcrossTails(t *testing.T) {
+	t.Parallel()
+
+	chunk := int64(1 << 20)
+
+	var tails []int64
+	for tail := int64(1); tail <= 5*BlockSize; tail++ {
+		tails = append(tails, tail)
+	}
+	for _, base := range []int64{
+		chunk - 1, chunk, chunk + 1,
+		2*chunk - 1, 2 * chunk, 2*chunk + 1,
+		3*chunk - 1, 3 * chunk,
+	} {
+		tails = append(tails, base)
+	}
+
+	for k := 1; k <= 16; k++ {
+		for _, total := range tails {
+			l, err := Plan(total, chunk, k)
+			if err != nil {
+				t.Fatalf("Plan(%d, %d, %d) = %v", total, chunk, k, err)
+			}
+
+			var dataStored int64
+			for stripe := range l.Stripes {
+				dataStored += int64(k) * l.StripeShardLen(stripe)
+			}
+			if padding := dataStored - total; padding < 0 ||
+				padding > int64(k)*BlockSize {
+				t.Fatalf("total=%d k=%d: padding = %d, want 0..%d",
+					total, k, padding, int64(k)*BlockSize)
+			}
+
+			var shards int64
+			for shard := 0; shard < l.DataShardCount(); shard++ {
+				stripe, index := l.StripeOf(shard)
+				shards += l.DataShardSize(stripe, index)
+			}
+			if shards != total {
+				t.Fatalf("total=%d k=%d: data shard sizes sum to %d", total, k, shards)
+			}
+		}
 	}
 }

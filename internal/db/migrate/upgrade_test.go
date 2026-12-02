@@ -133,6 +133,18 @@ func TestUpgradeFromBaselinePreservesExistingRows(t *testing.T) {
 			t.Fatalf("insert segment: %v", err)
 		}
 		if _, err := db.ExecContext(ctx,
+			`INSERT INTO file_blobs (file_id, data) VALUES (?, X'00')`, s.fileID); err != nil {
+			t.Fatalf("insert file blob: %v", err)
+		}
+		var blobLen int
+		if err := db.QueryRowContext(ctx,
+			`SELECT length(data) FROM file_blobs WHERE file_id = ?`, s.fileID).Scan(&blobLen); err != nil {
+			t.Fatalf("read file blob: %v", err)
+		}
+		if blobLen != 1 {
+			t.Errorf("file blob length = %d, want 1", blobLen)
+		}
+		if _, err := db.ExecContext(ctx,
 			`INSERT INTO multipart_uploads (id, pool_id, object_key, account_id, chunk_size,
 				created_at, updated_at)
 			 VALUES ('upload', ?, 'key', 'acct', 1048576, ?, ?)`,

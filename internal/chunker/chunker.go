@@ -27,6 +27,10 @@ type Splitter struct {
 	size  int64
 	index int64
 	buf   []byte
+
+	// layout, when set, makes the splitter follow a planned final stripe
+	// instead of reading uniform chunk-size shards (ADR-03).
+	layout *Layout
 }
 
 func NewSplitter(size int64) (*Splitter, error) {
@@ -48,14 +52,28 @@ func NewSplitter(size int64) (*Splitter, error) {
 func (s *Splitter) Size() int64 { return s.size }
 
 func (s *Splitter) Next(r io.Reader) (Chunk, error) {
-	n, err := io.ReadFull(r, s.buf)
+	width := s.size
+	if s.layout != nil {
+		stripe, index, ok := s.layout.DataShardAt(int(s.index))
+		if !ok {
+			return Chunk{}, io.EOF
+		}
+		width = s.layout.DataShardSize(stripe, index)
+	}
+
+	n, err := io.ReadFull(r, s.buf[:width])
 
 	switch {
 	case errors.Is(err, io.EOF) && n == 0:
-
-		return Chunk{}, io.EOF
+		if s.layout == nil {
+			return Chunk{}, io.EOF
+		}
+		return Chunk{}, fmt.Errorf("chunker: the source ended before chunk %d", s.index)
 	case err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF):
 		return Chunk{}, fmt.Errorf("chunker: read chunk %d: %w", s.index, err)
+	case err != nil && s.layout != nil:
+		return Chunk{}, fmt.Errorf("chunker: chunk %d is %d bytes, the layout expects %d",
+			s.index, n, width)
 	}
 
 	digest := sha256.Sum256(s.buf[:n])

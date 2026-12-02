@@ -33,6 +33,14 @@ func (s *Store) LoadStripe(
 	return loadStripe(ctx, sess, s.cipher, file, params, codec, group, stripeIndex)
 }
 
+func stripeWidth(file metadata.File, stripeIndex int) int64 {
+	if stripeIndex == file.Stripes()-1 &&
+		file.ShardLenTail > 0 && file.ShardLenTail < file.ChunkSize {
+		return file.ShardLenTail
+	}
+	return file.ChunkSize
+}
+
 func loadStripe(
 	ctx context.Context,
 	sess *session,
@@ -43,7 +51,7 @@ func loadStripe(
 	group []metadata.Chunk,
 	stripeIndex int,
 ) (LoadedStripe, error) {
-	width := int(file.ChunkSize)
+	width := int(stripeWidth(file, stripeIndex))
 	shards := params.Alloc(width)
 
 	var fileKey []byte

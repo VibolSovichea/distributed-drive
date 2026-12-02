@@ -13,6 +13,10 @@ const (
 	MaxChunkSize = 512 << 20
 
 	MaxNameLength = 128
+
+	// MaxObjectKeyLength is the S3 object-key limit in bytes. It is separate
+	// from MaxNameLength so admin-only names keep their stricter limit.
+	MaxObjectKeyLength = 1024
 )
 
 type Pool struct {
@@ -271,6 +275,9 @@ func (f File) Validate() error {
 	case len(f.Name) > MaxNameLength:
 		return fmt.Errorf("%w: file name must be at most %d characters, got %d",
 			ErrInvalid, MaxNameLength, len(f.Name))
+	case len(f.ObjectKey) > MaxObjectKeyLength:
+		return fmt.Errorf("%w: object key must be at most %d bytes, got %d",
+			ErrInvalid, MaxObjectKeyLength, len(f.ObjectKey))
 	case f.Size < 0:
 		return fmt.Errorf("%w: file size must not be negative, got %d", ErrInvalid, f.Size)
 	case f.ShardLenTail < 0:
@@ -314,10 +321,16 @@ func (f File) Stripes() int {
 }
 
 func (f File) DataShardCount() int {
-	if f.Size == 0 || f.ChunkSize <= 0 {
+	if f.Size <= 0 || f.ChunkSize <= 0 {
 		return 0
 	}
-	return int((f.Size + f.ChunkSize - 1) / f.ChunkSize)
+	stripes := f.Stripes()
+	if stripes == 0 {
+		return 0
+	}
+	tail := f.tailBytes()
+	width := f.tailShardWidth()
+	return (stripes-1)*f.DataChunks + int((tail+width-1)/width)
 }
 
 func (f File) ParityShardCount() int {
@@ -329,11 +342,34 @@ func (f File) TotalShardCount() int {
 }
 
 func (f File) LastDataShardSize() int64 {
-	if f.Size == 0 || f.ChunkSize <= 0 {
+	if f.Size <= 0 || f.ChunkSize <= 0 {
 		return 0
 	}
-	if remainder := f.Size % f.ChunkSize; remainder != 0 {
-		return remainder
+	stripes := f.Stripes()
+	if stripes == 0 {
+		return 0
+	}
+	tail := f.tailBytes()
+	width := f.tailShardWidth()
+	used := (tail + width - 1) / width
+	return tail - (used-1)*width
+}
+
+func (f File) tailBytes() int64 {
+	if f.Size <= 0 || f.ChunkSize <= 0 || f.DataChunks < 1 {
+		return 0
+	}
+	perStripe := f.ChunkSize * int64(f.DataChunks)
+	tail := f.Size % perStripe
+	if tail == 0 {
+		return perStripe
+	}
+	return tail
+}
+
+func (f File) tailShardWidth() int64 {
+	if f.ShardLenTail > 0 && f.ShardLenTail < f.ChunkSize {
+		return f.ShardLenTail
 	}
 	return f.ChunkSize
 }

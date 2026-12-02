@@ -66,7 +66,7 @@ func (s *Store) DetectLost(ctx context.Context, poolID string) ([]LostShard, err
 				continue
 			}
 
-			if err := statShard(ctx, sess, file, chunk); err != nil {
+			if err := s.statShard(ctx, sess, file, chunk); err != nil {
 				lost = append(lost, LostShard{
 					FileID: file.ID, StripeIndex: chunk.StripeIndex, Index: chunk.Index,
 					NodeID: chunk.NodeID, Reason: err,
@@ -78,7 +78,7 @@ func (s *Store) DetectLost(ctx context.Context, poolID string) ([]LostShard, err
 	return lost, nil
 }
 
-func statShard(ctx context.Context, sess *session, file metadata.File, chunk metadata.Chunk) error {
+func (s *Store) statShard(ctx context.Context, sess *session, file metadata.File, chunk metadata.Chunk) error {
 	handle, err := sess.node(ctx, chunk.NodeID)
 	if err != nil {
 		return err
@@ -89,9 +89,17 @@ func statShard(ctx context.Context, sess *session, file metadata.File, chunk met
 		return err
 	}
 
-	if remote.Size != file.ChunkSize {
+	want := stripeWidth(file, chunk.StripeIndex)
+	if file.Encrypted {
+		c := s.cipher.Cipher
+		if c == nil {
+			c = crypto.DefaultCipher
+		}
+		want += int64(c.Overhead())
+	}
+	if remote.Size != want {
 		return fmt.Errorf("%w: object %s on node %s is %d bytes, want %d",
-			provider.ErrInvalid, remote.ID, chunk.NodeID, remote.Size, file.ChunkSize)
+			provider.ErrInvalid, remote.ID, chunk.NodeID, remote.Size, want)
 	}
 	return nil
 }
@@ -112,6 +120,12 @@ func (s *Store) RepairFile(ctx context.Context, fileID string) (RepairResult, er
 		return RepairResult{}, fmt.Errorf("store: load the pool: %w", err)
 	}
 
+	if _, err := s.meta.GetFileBlob(ctx, fileID); err == nil {
+		return RepairResult{FileID: fileID, Healthy: true}, nil
+	} else if !errors.Is(err, metadata.ErrNotFound) {
+		return RepairResult{}, fmt.Errorf("store: load the file's inline blob: %w", err)
+	}
+
 	chunks, err := s.meta.GetFileChunks(ctx, fileID)
 	if err != nil {
 		return RepairResult{}, fmt.Errorf("store: load the file's shards: %w", err)
@@ -122,6 +136,9 @@ func (s *Store) RepairFile(ctx context.Context, fileID string) (RepairResult, er
 		return RepairResult{}, err
 	}
 	if len(stripes) == 0 {
+		if file.Size == 0 {
+			return RepairResult{FileID: fileID, Healthy: true}, nil
+		}
 		return RepairResult{}, fmt.Errorf("%w: file %s has no stripes", metadata.ErrInvalid, fileID)
 	}
 
@@ -198,12 +215,14 @@ func (s *Store) restoreStripe(
 		}
 	}
 
+	width := stripeWidth(file, stripeIndex)
+
 	wanted := make([]placement.Shard, 0, len(loaded.Rebuilt))
 	for _, index := range loaded.Rebuilt {
 		wanted = append(wanted, placement.Shard{
 			Stripe: stripeIndex,
 			Index:  index,
-			Size:   group[index].Size,
+			Size:   width,
 		})
 	}
 
@@ -242,6 +261,7 @@ func (s *Store) restoreStripe(
 		row.RemoteFileID = remote.ID
 
 		row.Hash = chunker.Hash(plaintext)
+		row.ShardLen = width
 		row.CreatedAt = s.now()
 
 		restored = append(restored, restoredShard{
@@ -327,7 +347,10 @@ func (s *Store) SweepAbandoned(ctx context.Context, olderThan time.Duration) (in
 		}
 
 		for _, file := range files {
-			if file.Status != metadata.FileStatusUploading || file.UpdatedAt.After(cutoff) {
+			switch {
+			case file.Status == metadata.FileStatusDeleting:
+			case file.Status == metadata.FileStatusUploading && !file.UpdatedAt.After(cutoff):
+			default:
 				continue
 			}
 			if err := s.sweepFile(ctx, file); err != nil {
@@ -346,17 +369,15 @@ func (s *Store) sweepFile(ctx context.Context, file metadata.File) error {
 		return fmt.Errorf("store: load file %s's shards: %w", file.ID, err)
 	}
 
-	sess := newSession(s.nodes, s.meta)
-	for _, chunk := range chunks {
-		if chunk.RemoteFileID == "" {
-			continue
-		}
-
-		_ = sess.delete(ctx, chunk.NodeID, chunk.RemoteFileID)
+	if err := s.deleteShards(ctx, chunks); err != nil {
+		return err
 	}
 
 	if err := s.meta.DeleteFileChunks(ctx, file.ID); err != nil {
 		return fmt.Errorf("store: drop file %s's shard rows: %w", file.ID, err)
+	}
+	if err := s.meta.DeleteFileSegments(ctx, file.ID); err != nil {
+		return fmt.Errorf("store: drop file %s's segments: %w", file.ID, err)
 	}
 	if err := s.meta.DeleteFile(ctx, file.ID); err != nil {
 		return fmt.Errorf("store: drop file %s: %w", file.ID, err)

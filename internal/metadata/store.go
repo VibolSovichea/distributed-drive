@@ -44,6 +44,11 @@ type Store interface {
 	UpdateFile(ctx context.Context, file File) error
 	DeleteFile(ctx context.Context, id string) error
 
+	// PutFileBlob stores a small object inline instead of sharding it. The
+	// blob is deleted with the file row.
+	PutFileBlob(ctx context.Context, fileID string, data []byte) error
+	GetFileBlob(ctx context.Context, fileID string) ([]byte, error)
+
 	CreateSegments(ctx context.Context, segments []Segment) error
 	ListFileSegments(ctx context.Context, fileID string) ([]Segment, error)
 	DeleteFileSegments(ctx context.Context, fileID string) error

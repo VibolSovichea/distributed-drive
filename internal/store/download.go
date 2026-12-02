@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/VibolSovichea/distributed-drive/internal/chunker"
+	"github.com/VibolSovichea/distributed-drive/internal/crypto"
 	"github.com/VibolSovichea/distributed-drive/internal/ec"
 	"github.com/VibolSovichea/distributed-drive/internal/metadata"
 )
@@ -25,6 +26,14 @@ func (s *Store) Download(ctx context.Context, fileID string) (io.ReadCloser, err
 	case metadata.FileStatusCommitted, metadata.FileStatusDegraded:
 	default:
 		return nil, fmt.Errorf("%w: it is %s", ErrFileNotReadable, file.Status)
+	}
+
+	blob, err := s.meta.GetFileBlob(ctx, fileID)
+	switch {
+	case err == nil:
+		return s.openInline(ctx, file, blob)
+	case !errors.Is(err, metadata.ErrNotFound):
+		return nil, fmt.Errorf("store: load the file's inline blob: %w", err)
 	}
 
 	chunks, err := s.meta.GetFileChunks(ctx, fileID)
@@ -75,6 +84,40 @@ func (s *Store) Download(ctx context.Context, fileID string) (io.ReadCloser, err
 
 		onComplete: func() { s.markIntact(ctx, file) },
 	}, nil
+}
+
+func (s *Store) openInline(ctx context.Context, file metadata.File, stored []byte) (io.ReadCloser, error) {
+	data := stored
+	if file.Encrypted {
+		if !s.cipher.Enabled() {
+			return nil, fmt.Errorf("%w: the inline object is encrypted and no key is configured",
+				ErrFileNotReadable)
+		}
+		key, err := crypto.DeriveKey(s.cipher.MasterKey, file.ID)
+		if err != nil {
+			return nil, fmt.Errorf("store: derive the inline object's key: %w", err)
+		}
+		data, err = crypto.DecryptShard(s.cipher.Cipher, key, stored, 0, 0)
+		if err != nil {
+			return nil, fmt.Errorf("%w: the inline object cannot be decrypted: %w",
+				ErrFileCorrupt, err)
+		}
+	}
+
+	if int64(len(data)) != file.Size {
+		return nil, fmt.Errorf("%w: the inline object is %d bytes, want %d",
+			ErrFileCorrupt, len(data), file.Size)
+	}
+	if file.ContentHash != "" {
+		digest := sha256.Sum256(data)
+		if got := hex.EncodeToString(digest[:]); got != file.ContentHash {
+			return nil, fmt.Errorf("%w: got sha256 %s, want %s",
+				ErrFileCorrupt, got, file.ContentHash)
+		}
+	}
+
+	s.markIntact(ctx, file)
+	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
 func (s *Store) markIntact(ctx context.Context, file metadata.File) {

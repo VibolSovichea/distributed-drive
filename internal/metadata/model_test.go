@@ -340,6 +340,15 @@ func TestFileValidate(t *testing.T) {
 			wantSub: "at most 256",
 		},
 		{name: "unknown status", mutate: func(f *File) { f.Status = "lost" }, wantSub: "unknown file status"},
+		{
+			name:   "object key at the limit",
+			mutate: func(f *File) { f.ObjectKey = strings.Repeat("k", MaxObjectKeyLength) },
+		},
+		{
+			name:    "object key too long",
+			mutate:  func(f *File) { f.ObjectKey = strings.Repeat("k", MaxObjectKeyLength+1) },
+			wantSub: "at most 1024 bytes",
+		},
 	}
 
 	for _, tt := range tests {
@@ -587,5 +596,54 @@ func TestNodeLastSeenIsAPointer(t *testing.T) {
 	seen := Node{LastSeen: &now}
 	if seen.LastSeen == nil || !seen.LastSeen.Equal(now) {
 		t.Errorf("LastSeen = %v, want %v", seen.LastSeen, now)
+	}
+}
+
+func TestFileDataShardCountUsesTheTailWidth(t *testing.T) {
+	const chunkSize = int64(1 << 20)
+	const k = 4
+
+	tests := []struct {
+		name       string
+		size       int64
+		shardTail  int64
+		wantShards int
+		wantLast   int64
+	}{
+		{
+			name: "one short shard", size: 100, shardTail: 4096,
+			wantShards: 1, wantLast: 100,
+		},
+		{
+			name: "two short shards", size: 5000, shardTail: 4096,
+			wantShards: 2, wantLast: 904,
+		},
+		{
+			name: "an interior stripe plus a tail", size: k*chunkSize + 5000, shardTail: 4096,
+			wantShards: k + 2, wantLast: 904,
+		},
+		{
+			name: "a full tail", size: k * chunkSize, shardTail: chunkSize,
+			wantShards: k, wantLast: chunkSize,
+		},
+		{
+			name: "uniform legacy padding", size: chunkSize + 100,
+			wantShards: 2, wantLast: 100,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file := File{
+				Size: tt.size, ChunkSize: chunkSize, DataChunks: k,
+				ShardLenTail: tt.shardTail,
+			}
+			if got := file.DataShardCount(); got != tt.wantShards {
+				t.Errorf("DataShardCount() = %d, want %d", got, tt.wantShards)
+			}
+			if got := file.LastDataShardSize(); got != tt.wantLast {
+				t.Errorf("LastDataShardSize() = %d, want %d", got, tt.wantLast)
+			}
+		})
 	}
 }

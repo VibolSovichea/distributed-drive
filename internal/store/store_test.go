@@ -174,17 +174,35 @@ func TestShardSizesAreTheTrueOnesNotThePaddedOnes(t *testing.T) {
 			if !ok {
 				t.Fatalf("stripe %d has no shard %d", stripe, i)
 			}
-			if chunk.Size != smallChunk {
-				t.Errorf("stripe %d shard %d: size %d, want %d", stripe, i, chunk.Size, smallChunk)
+			want := int64(smallChunk)
+			if stripe == 2 {
+				want = 4096
+			}
+			if chunk.Size != want {
+				t.Errorf("stripe %d shard %d: size %d, want %d", stripe, i, chunk.Size, want)
+			}
+			if chunk.ShardLen != want {
+				t.Errorf("stripe %d shard %d: shard length %d, want %d",
+					stripe, i, chunk.ShardLen, want)
 			}
 			if chunk.ChunkType != metadata.ChunkTypeParity {
 				t.Errorf("stripe %d shard %d: type %s, want parity", stripe, i, chunk.ChunkType)
 			}
 		}
 	}
+
+	if got := last[0].ShardLen; got != 4096 {
+		t.Errorf("last stripe data 0: shard length %d, want 4096", got)
+	}
+	if got := last[1].ShardLen; got != 4096 {
+		t.Errorf("last stripe data 1: shard length %d, want 4096", got)
+	}
+	if got := last[0].Size + last[1].Size; got != tail {
+		t.Errorf("last stripe data sizes sum to %d, want %d", got, tail)
+	}
 }
 
-func TestEveryStripeIsStoredAtFullWidth(t *testing.T) {
+func TestInteriorStripesAreStoredAtFullWidth(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, harnessOpts{k: 2, m: 2, chunk: smallChunk, nodes: 4})
@@ -196,9 +214,17 @@ func TestEveryStripeIsStoredAtFullWidth(t *testing.T) {
 		body := node.objects[chunk.RemoteFileID]
 		node.mu.Unlock()
 
-		if int64(len(body)) != smallChunk {
-			t.Errorf("stripe %d shard %d stored %d bytes, want the full %d",
-				chunk.StripeIndex, chunk.Index, len(body), smallChunk)
+		if int64(len(body)) != chunk.ShardLen {
+			t.Errorf("stripe %d shard %d stored %d bytes, want its shard length of %d",
+				chunk.StripeIndex, chunk.Index, len(body), chunk.ShardLen)
+		}
+		if chunk.StripeIndex == 0 && chunk.ShardLen != smallChunk {
+			t.Errorf("stripe %d shard %d has length %d, want the full %d",
+				chunk.StripeIndex, chunk.Index, chunk.ShardLen, smallChunk)
+		}
+		if chunk.StripeIndex == 1 && chunk.ShardLen != 4096 {
+			t.Errorf("stripe %d shard %d has length %d, want 4096",
+				chunk.StripeIndex, chunk.Index, chunk.ShardLen)
 		}
 	}
 }

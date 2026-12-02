@@ -23,7 +23,8 @@ type fakeNode struct {
 	objects map[string][]byte
 	seq     int
 
-	failWrite bool
+	failWrite  bool
+	failDelete bool
 
 	failRead map[string]error
 
@@ -88,6 +89,9 @@ func (f *fakeNode) Download(_ context.Context, id string) (io.ReadCloser, error)
 func (f *fakeNode) Delete(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failDelete {
+		return provider.Unavailablef(fmt.Errorf("injected delete failure"))
+	}
 	if _, ok := f.objects[id]; !ok {
 		return provider.NotFound(id)
 	}
@@ -209,6 +213,7 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 		Now:              func() time.Time { return time.Unix(1700000000, 0).UTC() },
 		NewID:            func() string { seq++; return fmt.Sprintf("id-%d", seq) },
 		ShardConcurrency: opts.concurr,
+		InlineThreshold:  -1,
 	})
 	if err != nil {
 		t.Fatalf("New() = %v", err)

@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +20,8 @@ import (
 	"github.com/VibolSovichea/distributed-drive/internal/placement"
 	"github.com/VibolSovichea/distributed-drive/internal/provider"
 )
+
+const DefaultInlineThreshold int64 = 64 << 10
 
 var (
 	ErrNoUsableNodes = errors.New("store: the pool cannot hold a stripe")
@@ -47,16 +51,21 @@ type Options struct {
 	ShardConcurrency int
 
 	CipherConfig *crypto.CipherConfig
+
+	// InlineThreshold is the largest object stored as one blob in SQLite.
+	// Zero uses DefaultInlineThreshold; a negative value disables inlining.
+	InlineThreshold int64
 }
 
 type Store struct {
 	meta  metadata.Store
 	nodes NodeResolver
 
-	now     func() time.Time
-	newID   func() string
-	concurr int
-	cipher  *crypto.CipherConfig
+	now             func() time.Time
+	newID           func() string
+	concurr         int
+	cipher          *crypto.CipherConfig
+	inlineThreshold int64
 }
 
 func New(opts Options) (*Store, error) {
@@ -88,6 +97,14 @@ func New(opts Options) (*Store, error) {
 		s.cipher = &crypto.CipherConfig{}
 	}
 
+	s.inlineThreshold = opts.InlineThreshold
+	if s.inlineThreshold == 0 {
+		s.inlineThreshold = DefaultInlineThreshold
+	}
+	if s.inlineThreshold < 0 {
+		s.inlineThreshold = 0
+	}
+
 	return s, nil
 }
 
@@ -95,6 +112,10 @@ type UploadInput struct {
 	PoolID string
 
 	Name string
+
+	// ObjectKey is the S3 key for this object. It is empty for admin-only
+	// uploads.
+	ObjectKey string
 
 	ContentType string
 
@@ -105,6 +126,8 @@ type UploadInput struct {
 
 type uploadProgress struct {
 	total int64
+
+	tailLen int64
 
 	stripes int
 
@@ -138,9 +161,11 @@ func (s *Store) Upload(ctx context.Context, in UploadInput) (metadata.File, erro
 		ID:           s.newID(),
 		PoolID:       pool.ID,
 		Name:         in.Name,
+		ObjectKey:    in.ObjectKey,
 		ChunkSize:    pool.ChunkSize,
 		DataChunks:   pool.DataChunks,
 		ParityChunks: pool.ParityChunks,
+		Encrypted:    pool.Encrypted && s.cipher.Enabled(),
 		Status:       metadata.FileStatusUploading,
 		CreatedAt:    s.now(),
 	}
@@ -149,13 +174,22 @@ func (s *Store) Upload(ctx context.Context, in UploadInput) (metadata.File, erro
 		return metadata.File{}, fmt.Errorf("store: record the file: %w", err)
 	}
 
+	source, inline, err := s.inlineCandidate(in.Source, in.Size)
+	if err != nil {
+		return metadata.File{}, err
+	}
+	if inline != nil {
+		return s.commitInline(ctx, file, inline)
+	}
+	in.Source = source
+
 	progress, err := s.uploadStripes(ctx, in, file, pool, params, codec, splitter)
 	if err != nil {
-
 		return metadata.File{}, err
 	}
 
 	file.Size = progress.total
+	file.ShardLenTail = progress.tailLen
 	file.ContentHash = hex.EncodeToString(progress.digest.Sum(nil))
 	file.Status = metadata.FileStatusCommitted
 	file.UpdatedAt = s.now()
@@ -163,6 +197,67 @@ func (s *Store) Upload(ctx context.Context, in UploadInput) (metadata.File, erro
 		return metadata.File{}, fmt.Errorf("store: commit the file: %w", err)
 	}
 
+	return file, nil
+}
+
+// inlineCandidate peeks at the start of a source. A non-nil blob means the
+// whole object is small enough to store inline; a non-nil reader is the source
+// to continue with otherwise.
+func (s *Store) inlineCandidate(source io.Reader, size int64) (io.Reader, []byte, error) {
+	if s.inlineThreshold <= 0 || size >= s.inlineThreshold {
+		return source, nil, nil
+	}
+
+	buffered := bufio.NewReaderSize(source, int(s.inlineThreshold)+1)
+	_, err := buffered.Peek(int(s.inlineThreshold))
+	switch {
+	case err == nil:
+		return buffered, nil, nil
+	case errors.Is(err, io.EOF):
+		data, readErr := io.ReadAll(buffered)
+		if readErr != nil {
+			return nil, nil, fmt.Errorf("store: read the inline candidate: %w", readErr)
+		}
+		if int64(len(data)) < s.inlineThreshold {
+			return nil, data, nil
+		}
+		return bytes.NewReader(data), nil, nil
+	default:
+		return nil, nil, fmt.Errorf("store: inspect the upload: %w", err)
+	}
+}
+
+func (s *Store) commitInline(ctx context.Context, file metadata.File, data []byte) (metadata.File, error) {
+	stored := data
+	if file.Encrypted {
+		key, err := crypto.DeriveKey(s.cipher.MasterKey, file.ID)
+		if err != nil {
+			return metadata.File{}, fmt.Errorf("store: derive file key for an inline object: %w", err)
+		}
+		stored, err = crypto.EncryptShard(s.cipher.Cipher, key, data, 0, 0)
+		if err != nil {
+			return metadata.File{}, fmt.Errorf("store: encrypt an inline object: %w", err)
+		}
+	}
+
+	digest := sha256.Sum256(data)
+	file.Size = int64(len(data))
+	file.ContentHash = hex.EncodeToString(digest[:])
+	file.Status = metadata.FileStatusCommitted
+	file.UpdatedAt = s.now()
+
+	err := s.meta.WithTx(ctx, func(ctx context.Context, tx metadata.Store) error {
+		if err := tx.PutFileBlob(ctx, file.ID, stored); err != nil {
+			return fmt.Errorf("store: record the inline object: %w", err)
+		}
+		if err := tx.UpdateFile(ctx, file); err != nil {
+			return fmt.Errorf("store: commit the inline object: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return metadata.File{}, err
+	}
 	return file, nil
 }
 
@@ -178,13 +273,15 @@ func (s *Store) uploadStripes(
 	var progress uploadProgress
 	progress.digest = sha256.New()
 
-	width := int(pool.ChunkSize)
+	fullWidth := int(pool.ChunkSize)
 
 	data := make([][]byte, pool.DataChunks)
 	for i := range data {
-		data[i] = make([]byte, width)
+		data[i] = make([]byte, fullWidth)
 	}
-	parity := params.Alloc(width)[params.Data:]
+	parity := params.Alloc(fullWidth)[params.Data:]
+
+	tail := make([]byte, 0, fullWidth*pool.DataChunks)
 
 	shards := make([][]byte, 0, params.Shards())
 	sizes := make([]int64, 0, params.Shards())
@@ -196,9 +293,8 @@ func (s *Store) uploadStripes(
 		clearAll(data)
 		clearAll(parity)
 
-		sizes = sizes[:0]
-		filled := 0
-		for filled < pool.DataChunks {
+		tail = tail[:0]
+		for filled := 0; filled < pool.DataChunks; filled++ {
 			chunk, err := splitter.Next(in.Source)
 			if errors.Is(err, io.EOF) {
 				break
@@ -207,32 +303,56 @@ func (s *Store) uploadStripes(
 				return progress, fmt.Errorf("store: read stripe %d: %w", stripe, err)
 			}
 
-			copy(data[filled], chunk.Data)
-			sizes = append(sizes, chunk.Size)
+			tail = append(tail, chunk.Data...)
 			progress.digest.Write(chunk.Data)
-			filled++
 		}
 
-		if filled == 0 {
-
+		if len(tail) == 0 {
 			break
 		}
 
-		for range pool.DataChunks - filled {
-			sizes = append(sizes, 0)
+		layout, err := chunker.Plan(int64(len(tail)), pool.ChunkSize, pool.DataChunks)
+		if err != nil {
+			return progress, fmt.Errorf("store: plan stripe %d: %w", stripe, err)
 		}
+		stripeWidth := layout.TailShardLen
 
+		sizes = sizes[:0]
+		for i := range pool.DataChunks {
+			size := int64(0)
+			if i < layout.DataInLast {
+				size = stripeWidth
+				if i == layout.DataInLast-1 {
+					size = layout.LastDataShardSize()
+				}
+			}
+			sizes = append(sizes, size)
+
+			start := i * int(stripeWidth)
+			end := start + int(stripeWidth)
+			if start < len(tail) {
+				if end > len(tail) {
+					end = len(tail)
+				}
+				copy(data[i], tail[start:end])
+			}
+		}
 		for range pool.ParityChunks {
-			sizes = append(sizes, pool.ChunkSize)
+			sizes = append(sizes, stripeWidth)
 		}
 
-		shards = append(shards[:0], data...)
-		shards = append(shards, parity...)
+		shards = shards[:0]
+		for i := range data {
+			shards = append(shards, data[i][:stripeWidth])
+		}
+		for i := range parity {
+			shards = append(shards, parity[i][:stripeWidth])
+		}
 		if err := codec.Encode(shards); err != nil {
 			return progress, fmt.Errorf("store: encode stripe %d: %w", stripe, err)
 		}
 
-		if err := s.writeStripe(ctx, sess, in, file, pool, stripe, shards, sizes); err != nil {
+		if err := s.writeStripe(ctx, sess, in, file, pool, stripe, shards, sizes, stripeWidth); err != nil {
 			return progress, err
 		}
 		progress.stripes++
@@ -242,6 +362,12 @@ func (s *Store) uploadStripes(
 		}
 
 		file.Size = progress.total
+		if stripeWidth < pool.ChunkSize {
+			progress.tailLen = stripeWidth
+		} else {
+			progress.tailLen = 0
+		}
+		file.ShardLenTail = progress.tailLen
 		file.UpdatedAt = s.now()
 		if err := s.meta.UpdateFile(ctx, file); err != nil {
 			return progress, fmt.Errorf("store: record progress after stripe %d: %w", stripe, err)
@@ -271,11 +397,12 @@ func (s *Store) writeStripe(
 	stripe int,
 	shards [][]byte,
 	sizes []int64,
+	width int64,
 ) error {
 
 	planned := make([]placement.Shard, 0, len(shards))
-	for i, size := range sizes {
-		planned = append(planned, placement.Shard{Stripe: stripe, Index: i, Size: size})
+	for i := range sizes {
+		planned = append(planned, placement.Shard{Stripe: stripe, Index: i, Size: width})
 	}
 
 	nodes, err := s.meta.ListPoolNodes(ctx, pool.ID)
@@ -347,7 +474,8 @@ func (s *Store) writeStripe(
 			Index:        r.assignment.Index,
 			ChunkType:    shardType,
 			RemoteFileID: r.remote.ID,
-			Size:         r.assignment.Size,
+			Size:         sizes[r.assignment.Index],
+			ShardLen:     width,
 
 			Hash:      chunker.Hash(shards[r.assignment.Index]),
 			CreatedAt: now,
