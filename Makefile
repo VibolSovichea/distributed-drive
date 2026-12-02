@@ -18,6 +18,11 @@ build: ## Build the server binary into ./bin
 	@mkdir -p $(BIN_DIR)
 	go build -trimpath -o $(BIN_DIR)/$(BINARY) $(CMD)
 
+.PHONY: build-dd
+build-dd: ## Build the admin CLI into ./bin
+	@mkdir -p $(BIN_DIR)
+	go build -trimpath -o $(BIN_DIR)/dd ./cmd/dd
+
 .PHONY: run
 run: ## Run the server (reads .env if present)
 	go run $(CMD)

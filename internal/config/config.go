@@ -52,6 +52,12 @@ func (s StorageConfig) AnyProviderEnabled() bool {
 	return s.GoogleEnabled() || strings.TrimSpace(s.LocalNodeRoot) != ""
 }
 
+type S3Config struct {
+	Region string
+
+	AccessKeyMaster string
+}
+
 type LoggingConfig struct {
 	Level  string
 	Format string
@@ -61,6 +67,7 @@ type Config struct {
 	HTTP     HTTPConfig
 	Database DatabaseConfig
 	Storage  StorageConfig
+	S3       S3Config
 	Logging  LoggingConfig
 }
 
@@ -83,6 +90,9 @@ func Defaults() Config {
 		Storage: StorageConfig{
 
 			TokenDir: filepath.Join("data", "tokens"),
+		},
+		S3: S3Config{
+			Region: "us-east-1",
 		},
 		Logging: LoggingConfig{
 			Level:  "info",
@@ -156,6 +166,9 @@ func loadFrom(lookup lookupFunc) (Config, error) {
 	str("STORAGE_GOOGLE_REDIRECT_URI", &cfg.Storage.GoogleRedirectURI)
 	str("STORAGE_LOCAL_NODE_ROOT", &cfg.Storage.LocalNodeRoot)
 
+	str("S3_REGION", &cfg.S3.Region)
+	str("S3_ACCESS_KEY_MASTER", &cfg.S3.AccessKeyMaster)
+
 	str("LOG_LEVEL", &cfg.Logging.Level)
 	str("LOG_FORMAT", &cfg.Logging.Format)
 
@@ -204,7 +217,34 @@ func (c Config) validate() []error {
 			EnvPrefix, c.Logging.Format))
 	}
 
+	switch {
+	case c.S3.Region == "":
+		errs = append(errs, fmt.Errorf("%sS3_REGION: must not be empty", EnvPrefix))
+	case !validRegion(c.S3.Region):
+		errs = append(errs, fmt.Errorf("%sS3_REGION: %q must be lowercase letters, digits, or hyphens",
+			EnvPrefix, c.S3.Region))
+	}
+	if master := c.S3.AccessKeyMaster; master != "" && len(master) < s3MasterKeyMinLength {
+		errs = append(errs, fmt.Errorf("%sS3_ACCESS_KEY_MASTER: must be at least %d bytes when set, got %d",
+			EnvPrefix, s3MasterKeyMinLength, len(master)))
+	}
+
 	return errs
+}
+
+const s3MasterKeyMinLength = 32
+
+func validRegion(region string) bool {
+	for _, c := range region {
+		switch {
+		case c >= 'a' && c <= 'z',
+			c >= '0' && c <= '9',
+			c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (c Config) String() string {
@@ -213,12 +253,14 @@ func (c Config) String() string {
 		"http{addr:%s read_timeout:%s write_timeout:%s idle_timeout:%s shutdown_timeout:%s} "+
 			"database{path:%s busy_timeout:%s max_open_conns:%d migrate_on_open:%t} "+
 			"storage{token_dir:%s token_key:%t google:%t google_redirect:%q local_root:%q} "+
+			"s3{region:%s master_key:%t} "+
 			"logging{level:%s format:%s}",
 		c.HTTP.Addr, c.HTTP.ReadTimeout, c.HTTP.WriteTimeout,
 		c.HTTP.IdleTimeout, c.HTTP.ShutdownTimeout,
 		c.Database.Path, c.Database.BusyTimeout, c.Database.MaxOpenConns, c.Database.MigrateOnOpen,
 		c.Storage.TokenDir, strings.TrimSpace(c.Storage.TokenEncryptionKey) != "",
 		c.Storage.GoogleEnabled(), c.Storage.GoogleRedirectURI, c.Storage.LocalNodeRoot,
+		c.S3.Region, c.S3.AccessKeyMaster != "",
 		c.Logging.Level, c.Logging.Format,
 	)
 }

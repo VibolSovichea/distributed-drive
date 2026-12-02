@@ -39,6 +39,29 @@ orchestrator.
 Logs go to stdout. Durations are rendered as `15s` rather than as a nanosecond
 count, so a shutdown log reads correctly at a glance.
 
+## S3 API
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DD_S3_REGION` | `us-east-1` | The region a request's credential scope must use. A mismatch is rejected as `AuthorizationHeaderMalformed` (ADR-07). |
+| `DD_S3_ACCESS_KEY_MASTER` | *(none)* | Encrypts issued access-key secrets at rest (ADR-01). 32+ bytes when set, never defaulted. Required by the S3 listener and by `dd adm`. |
+
+**The access-key master key has no default and must be at least 32 bytes.** It
+does not have to be base64; any 32-byte-or-longer string works, and
+`openssl rand -base64 32` is a convenient way to make one. It is high-value
+material: it is never logged, and `Config.String()` reports only whether it is
+set. Losing it makes every credential issued under it unrecoverable.
+
+Access keys are managed with the admin CLI (`make build-dd` puts it in
+`./bin`). The plaintext secret is printed once, by `create-key`, and is never
+recoverable afterwards:
+
+```text
+dd adm create-account team
+dd adm create-key <account-id>
+dd adm revoke-key <access-key>
+```
+
 ## Storage providers
 
 Storage is configured separately from the core service, because a deployment

@@ -35,6 +35,8 @@ func TestLoadFromOverrides(t *testing.T) {
 		"DD_DATABASE_BUSY_TIMEOUT":   "2s",
 		"DD_DATABASE_MAX_OPEN_CONNS": "8",
 		"DD_MIGRATE_ON_START":        "false",
+		"DD_S3_REGION":               "eu-west-1",
+		"DD_S3_ACCESS_KEY_MASTER":    strings.Repeat("m", 32),
 		"DD_LOG_LEVEL":               "debug",
 		"DD_LOG_FORMAT":              "text",
 	}
@@ -70,6 +72,12 @@ func TestLoadFromOverrides(t *testing.T) {
 	}
 	if got.Database.MigrateOnOpen {
 		t.Error("Database.MigrateOnOpen = true, want false")
+	}
+	if got.S3.Region != "eu-west-1" {
+		t.Errorf("S3.Region = %q, want %q", got.S3.Region, "eu-west-1")
+	}
+	if got.S3.AccessKeyMaster != strings.Repeat("m", 32) {
+		t.Errorf("S3.AccessKeyMaster was not read from the environment")
 	}
 	if got.Logging.Level != "debug" {
 		t.Errorf("Logging.Level = %q, want %q", got.Logging.Level, "debug")
@@ -151,6 +159,21 @@ func TestLoadFromReportsInvalidValues(t *testing.T) {
 			envs:    map[string]string{"DD_HTTP_WRITE_TIMEOUT": "-1s"},
 			wantSub: "DD_HTTP_WRITE_TIMEOUT",
 		},
+		{
+			name:    "empty S3 region",
+			envs:    map[string]string{"DD_S3_REGION": "  "},
+			wantSub: "DD_S3_REGION",
+		},
+		{
+			name:    "malformed S3 region",
+			envs:    map[string]string{"DD_S3_REGION": "US-East-1"},
+			wantSub: "DD_S3_REGION",
+		},
+		{
+			name:    "short S3 master key",
+			envs:    map[string]string{"DD_S3_ACCESS_KEY_MASTER": strings.Repeat("m", 31)},
+			wantSub: "DD_S3_ACCESS_KEY_MASTER",
+		},
 	}
 
 	for _, tt := range tests {
@@ -199,7 +222,7 @@ func TestLoadReadsProcessEnvironment(t *testing.T) {
 func TestConfigStringRendersEverySection(t *testing.T) {
 	got := Defaults().String()
 
-	for _, want := range []string{"http{", "database{", "logging{", ":8080", "distributed-drive.db"} {
+	for _, want := range []string{"http{", "database{", "s3{", "logging{", ":8080", "distributed-drive.db", "us-east-1"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("String() = %q, want it to contain %q", got, want)
 		}
