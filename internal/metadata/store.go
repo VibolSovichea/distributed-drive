@@ -9,9 +9,21 @@ type Store interface {
 	CreatePool(ctx context.Context, pool Pool) error
 	GetPool(ctx context.Context, id string) (Pool, error)
 	GetPoolByName(ctx context.Context, name string) (Pool, error)
+	GetPoolByBucketName(ctx context.Context, bucketName string) (Pool, error)
 	ListPools(ctx context.Context) ([]Pool, error)
+	ListAccountPools(ctx context.Context, accountID string) ([]Pool, error)
 	UpdatePool(ctx context.Context, pool Pool) error
 	DeletePool(ctx context.Context, id string) error
+
+	CreateAccount(ctx context.Context, account Account) error
+	GetAccount(ctx context.Context, id string) (Account, error)
+	ListAccounts(ctx context.Context) ([]Account, error)
+	UpdateAccount(ctx context.Context, account Account) error
+
+	CreateCredential(ctx context.Context, credential Credential) error
+	GetCredential(ctx context.Context, accessKey string) (Credential, error)
+	ListAccountCredentials(ctx context.Context, accountID string) ([]Credential, error)
+	RevokeCredential(ctx context.Context, accessKey string, at time.Time) error
 
 	CreateNode(ctx context.Context, node Node) error
 	GetNode(ctx context.Context, id string) (Node, error)
@@ -27,9 +39,25 @@ type Store interface {
 
 	CreateFile(ctx context.Context, file File) error
 	GetFile(ctx context.Context, id string) (File, error)
+	GetFileByObjectKey(ctx context.Context, poolID, objectKey string) (File, error)
 	ListPoolFiles(ctx context.Context, poolID string) ([]File, error)
 	UpdateFile(ctx context.Context, file File) error
 	DeleteFile(ctx context.Context, id string) error
+
+	CreateSegments(ctx context.Context, segments []Segment) error
+	ListFileSegments(ctx context.Context, fileID string) ([]Segment, error)
+	DeleteFileSegments(ctx context.Context, fileID string) error
+
+	CreateMultipartUpload(ctx context.Context, upload MultipartUpload) error
+	GetMultipartUpload(ctx context.Context, id string) (MultipartUpload, error)
+	ListPoolMultipartUploads(ctx context.Context, poolID string) ([]MultipartUpload, error)
+	UpdateMultipartUpload(ctx context.Context, upload MultipartUpload) error
+	DeleteMultipartUpload(ctx context.Context, id string) error
+
+	PutMultipartPart(ctx context.Context, part MultipartPart) error
+	GetMultipartPart(ctx context.Context, uploadID string, partNumber int) (MultipartPart, error)
+	ListMultipartParts(ctx context.Context, uploadID string) ([]MultipartPart, error)
+	DeleteMultipartPart(ctx context.Context, uploadID string, partNumber int) error
 
 	CreateChunks(ctx context.Context, chunks []Chunk) error
 	GetFileChunks(ctx context.Context, fileID string) ([]Chunk, error)

@@ -39,7 +39,10 @@ func TestUpAppliesEveryEmbeddedMigration(t *testing.T) {
 		t.Errorf("Up() applied %d migrations, want %d", applied, len(available))
 	}
 
-	for _, table := range []string{"pools", "nodes", "pool_nodes", "files", "chunks"} {
+	for _, table := range []string{
+		"pools", "nodes", "pool_nodes", "files", "chunks",
+		"accounts", "credentials", "segments", "multipart_uploads", "multipart_parts",
+	} {
 		var name string
 		err := db.QueryRowContext(t.Context(),
 			"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&name)

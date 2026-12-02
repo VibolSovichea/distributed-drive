@@ -8,22 +8,29 @@ import (
 	"github.com/VibolSovichea/distributed-drive/internal/metadata"
 )
 
-const fileColumns = `id, pool_id, name, size, content_hash,
-	chunk_size, data_chunks, parity_chunks, encrypted, status, created_at, updated_at`
+const fileColumns = `id, pool_id, name, object_key, etag, content_type, version_id,
+	size, content_hash, chunk_size, data_chunks, parity_chunks, shard_len_tail,
+	encrypted, status, created_at, updated_at`
 
 const (
 	insertFileSQL = `INSERT INTO files (` + fileColumns + `)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	selectFileSQL = `SELECT ` + fileColumns + ` FROM files WHERE id = ?`
+
+	selectFileByObjectKeySQL = `SELECT ` + fileColumns + ` FROM files
+		WHERE pool_id = ? AND object_key = ? AND status != 'deleting'
+		ORDER BY updated_at DESC, id DESC
+		LIMIT 1`
 
 	listPoolFilesSQL = `SELECT ` + fileColumns + ` FROM files
 		WHERE pool_id = ?
 		ORDER BY created_at DESC, id DESC`
 
 	updateFileSQL = `UPDATE files
-		SET pool_id = ?, name = ?, size = ?, content_hash = ?,
-		    chunk_size = ?, data_chunks = ?, parity_chunks = ?, encrypted = ?,
+		SET pool_id = ?, name = ?, object_key = ?, etag = ?, content_type = ?,
+		    version_id = ?, size = ?, content_hash = ?, chunk_size = ?,
+		    data_chunks = ?, parity_chunks = ?, shard_len_tail = ?, encrypted = ?,
 		    status = ?, updated_at = ?
 		WHERE id = ?`
 
@@ -42,8 +49,10 @@ func (s *Store) CreateFile(ctx context.Context, file metadata.File) error {
 	}
 
 	_, err := s.exec(ctx, "create file", insertFileSQL,
-		file.ID, file.PoolID, file.Name, file.Size, file.ContentHash,
-		file.ChunkSize, file.DataChunks, file.ParityChunks, boolToInt(file.Encrypted),
+		file.ID, file.PoolID, file.Name, nullString(file.ObjectKey), nullString(file.ETag),
+		nullString(file.ContentType), nullString(file.VersionID), file.Size,
+		file.ContentHash, file.ChunkSize, file.DataChunks, file.ParityChunks,
+		file.ShardLenTail, boolToInt(file.Encrypted),
 		string(file.Status), file.CreatedAt.UnixNano(), file.UpdatedAt.UnixNano(),
 	)
 	return err
@@ -56,6 +65,17 @@ func (s *Store) GetFile(ctx context.Context, id string) (metadata.File, error) {
 	}
 	if err != nil {
 		return metadata.File{}, classify("get file", err)
+	}
+	return file, nil
+}
+
+func (s *Store) GetFileByObjectKey(ctx context.Context, poolID, objectKey string) (metadata.File, error) {
+	file, err := scanFile(s.db.QueryRowContext(ctx, selectFileByObjectKeySQL, poolID, objectKey))
+	if errors.Is(err, sql.ErrNoRows) {
+		return metadata.File{}, notFound("object", objectKey)
+	}
+	if err != nil {
+		return metadata.File{}, classify("get file by object key", err)
 	}
 	return file, nil
 }
@@ -94,8 +114,10 @@ func (s *Store) UpdateFile(ctx context.Context, file metadata.File) error {
 	}
 
 	res, err := s.exec(ctx, "update file", updateFileSQL,
-		file.PoolID, file.Name, file.Size, file.ContentHash,
-		file.ChunkSize, file.DataChunks, file.ParityChunks, boolToInt(file.Encrypted),
+		file.PoolID, file.Name, nullString(file.ObjectKey), nullString(file.ETag),
+		nullString(file.ContentType), nullString(file.VersionID), file.Size,
+		file.ContentHash, file.ChunkSize, file.DataChunks, file.ParityChunks,
+		file.ShardLenTail, boolToInt(file.Encrypted),
 		string(file.Status), file.UpdatedAt.UnixNano(), file.ID,
 	)
 	if err != nil {
@@ -114,21 +136,30 @@ func (s *Store) DeleteFile(ctx context.Context, id string) error {
 
 func scanFile(row scanner) (metadata.File, error) {
 	var (
-		file      metadata.File
-		status    string
-		encrypted int
-		createdAt int64
-		updatedAt int64
+		file        metadata.File
+		objectKey   sql.NullString
+		etag        sql.NullString
+		contentType sql.NullString
+		versionID   sql.NullString
+		status      string
+		encrypted   int
+		createdAt   int64
+		updatedAt   int64
 	)
 
 	if err := row.Scan(
-		&file.ID, &file.PoolID, &file.Name, &file.Size, &file.ContentHash,
-		&file.ChunkSize, &file.DataChunks, &file.ParityChunks, &encrypted,
-		&status, &createdAt, &updatedAt,
+		&file.ID, &file.PoolID, &file.Name, &objectKey, &etag, &contentType,
+		&versionID, &file.Size, &file.ContentHash, &file.ChunkSize, &file.DataChunks,
+		&file.ParityChunks, &file.ShardLenTail, &encrypted, &status, &createdAt,
+		&updatedAt,
 	); err != nil {
 		return metadata.File{}, err
 	}
 
+	file.ObjectKey = objectKey.String
+	file.ETag = etag.String
+	file.ContentType = contentType.String
+	file.VersionID = versionID.String
 	file.Encrypted = encrypted != 0
 	file.Status = metadata.FileStatus(status)
 	file.CreatedAt = unixNanoToTime(createdAt)

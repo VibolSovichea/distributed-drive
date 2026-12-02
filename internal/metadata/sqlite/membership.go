@@ -32,7 +32,7 @@ const (
 		ORDER BY n.id ASC`
 
 	listPoolsForNodeSQL = `SELECT p.id, p.name, p.data_chunks, p.parity_chunks, p.chunk_size,
-		p.encrypted, p.created_at, p.updated_at
+		p.encrypted, p.bucket_name, p.account_id, p.created_at, p.updated_at
 		FROM pool_nodes pn
 		JOIN pools p ON p.id = pn.pool_id
 		WHERE pn.node_id = ?

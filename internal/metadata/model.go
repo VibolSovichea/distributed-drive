@@ -19,6 +19,13 @@ type Pool struct {
 	ID   string
 	Name string
 
+	// BucketName is the S3-visible name. It is empty for a pool that is only
+	// reachable through the admin API.
+	BucketName string
+
+	// AccountID owns the bucket. It is empty for pre-S3 pools.
+	AccountID string
+
 	DataChunks int
 
 	ParityChunks int
@@ -221,6 +228,19 @@ type File struct {
 	PoolID string
 	Name   string
 
+	// ObjectKey is the S3 key. Keys are opaque bytes; there is no path
+	// interpretation. It is empty for files that only exist via the admin API.
+	ObjectKey string
+
+	// ETag is the S3 entity tag, quoted on the wire. For a single-part upload
+	// it is the hex MD5; for multipart it is md5-of-md5s-N.
+	ETag string
+
+	ContentType string
+
+	// VersionID is reserved for a later versioning implementation (ADR-11).
+	VersionID string
+
 	Size int64
 
 	ContentHash string
@@ -228,6 +248,10 @@ type File struct {
 	ChunkSize    int64
 	DataChunks   int
 	ParityChunks int
+
+	// ShardLenTail is the final stripe's shard length (ADR-03). Zero means the
+	// object was written with uniform padding.
+	ShardLenTail int64
 
 	Encrypted bool
 
@@ -249,6 +273,9 @@ func (f File) Validate() error {
 			ErrInvalid, MaxNameLength, len(f.Name))
 	case f.Size < 0:
 		return fmt.Errorf("%w: file size must not be negative, got %d", ErrInvalid, f.Size)
+	case f.ShardLenTail < 0:
+		return fmt.Errorf("%w: tail shard length must not be negative, got %d",
+			ErrInvalid, f.ShardLenTail)
 	case f.ChunkSize < MinChunkSize:
 		return fmt.Errorf("%w: chunk size must be at least %d bytes, got %d",
 			ErrInvalid, int64(MinChunkSize), f.ChunkSize)
@@ -316,6 +343,10 @@ type Chunk struct {
 	FileID string
 	NodeID string
 
+	// SegmentIndex is the object segment this shard belongs to. Single-part
+	// objects use segment zero (ADR-02).
+	SegmentIndex int
+
 	StripeIndex int
 
 	Index     int
@@ -323,7 +354,10 @@ type Chunk struct {
 
 	RemoteFileID string
 
-	Size int64
+	// Size is the true payload length. ShardLen is the on-disk length, which
+	// may be padded beyond Size (ADR-03).
+	Size     int64
+	ShardLen int64
 
 	Hash string
 
@@ -338,6 +372,9 @@ func (c Chunk) Validate() error {
 		return fmt.Errorf("%w: chunk must belong to a file", ErrInvalid)
 	case c.NodeID == "":
 		return fmt.Errorf("%w: chunk must be placed on a node", ErrInvalid)
+	case c.SegmentIndex < 0:
+		return fmt.Errorf("%w: chunk segment index must not be negative, got %d",
+			ErrInvalid, c.SegmentIndex)
 	case c.StripeIndex < 0:
 		return fmt.Errorf("%w: chunk stripe index must not be negative, got %d",
 			ErrInvalid, c.StripeIndex)
@@ -347,10 +384,162 @@ func (c Chunk) Validate() error {
 		return fmt.Errorf("%w: chunk must record the remote object id", ErrInvalid)
 	case c.Size < 0:
 		return fmt.Errorf("%w: chunk size must not be negative, got %d", ErrInvalid, c.Size)
+	case c.ShardLen < 0:
+		return fmt.Errorf("%w: shard length must not be negative, got %d", ErrInvalid, c.ShardLen)
 	case c.Hash == "":
 		return fmt.Errorf("%w: chunk must record a hash", ErrInvalid)
 	case !c.ChunkType.Valid():
 		return fmt.Errorf("%w: unknown chunk type %q", ErrInvalid, c.ChunkType)
+	}
+	return nil
+}
+
+// Account owns credentials and buckets. It replaces the Google identity as the
+// authorisation principal.
+type Account struct {
+	ID   string
+	Name string
+
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+func (a Account) Validate() error {
+	switch {
+	case a.ID == "":
+		return fmt.Errorf("%w: account id must not be empty", ErrInvalid)
+	case a.Name == "":
+		return fmt.Errorf("%w: account name must not be empty", ErrInvalid)
+	case len(a.Name) > MaxNameLength:
+		return fmt.Errorf("%w: account name must be at most %d characters, got %d",
+			ErrInvalid, MaxNameLength, len(a.Name))
+	}
+	return nil
+}
+
+// Credential is an S3 access key pair. The secret is stored encrypted, never
+// hashed, because SigV4 needs the raw value (ADR-01).
+type Credential struct {
+	AccessKey   string
+	AccountID   string
+	SecretEnc   []byte
+	SecretNonce []byte
+
+	CreatedAt time.Time
+	RevokedAt *time.Time
+}
+
+func (c Credential) Validate() error {
+	switch {
+	case c.AccessKey == "":
+		return fmt.Errorf("%w: access key must not be empty", ErrInvalid)
+	case c.AccountID == "":
+		return fmt.Errorf("%w: credential must belong to an account", ErrInvalid)
+	case len(c.SecretEnc) == 0:
+		return fmt.Errorf("%w: credential must store an encrypted secret", ErrInvalid)
+	case len(c.SecretNonce) == 0:
+		return fmt.Errorf("%w: credential must store its secret nonce", ErrInvalid)
+	}
+	return nil
+}
+
+func (c Credential) Revoked() bool {
+	return c.RevokedAt != nil
+}
+
+// Segment is one independently encoded part of an object (ADR-02). A
+// single-part object has exactly one segment.
+type Segment struct {
+	FileID string
+	Index  int
+
+	Size   int64
+	SHA256 string
+	MD5    string
+
+	CreatedAt time.Time
+}
+
+func (s Segment) Validate() error {
+	switch {
+	case s.FileID == "":
+		return fmt.Errorf("%w: segment must belong to a file", ErrInvalid)
+	case s.Index < 0:
+		return fmt.Errorf("%w: segment index must not be negative, got %d", ErrInvalid, s.Index)
+	case s.Size < 0:
+		return fmt.Errorf("%w: segment size must not be negative, got %d", ErrInvalid, s.Size)
+	}
+	return nil
+}
+
+// MultipartUpload is an in-progress S3 multipart upload. ChunkSize is fixed at
+// creation so every part is encoded identically.
+type MultipartUpload struct {
+	ID        string
+	PoolID    string
+	ObjectKey string
+	AccountID string
+
+	ContentType string
+
+	ChunkSize int64
+
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+func (m MultipartUpload) Validate() error {
+	switch {
+	case m.ID == "":
+		return fmt.Errorf("%w: multipart upload id must not be empty", ErrInvalid)
+	case m.PoolID == "":
+		return fmt.Errorf("%w: multipart upload must belong to a pool", ErrInvalid)
+	case m.ObjectKey == "":
+		return fmt.Errorf("%w: multipart upload must name an object key", ErrInvalid)
+	case m.AccountID == "":
+		return fmt.Errorf("%w: multipart upload must belong to an account", ErrInvalid)
+	case m.ChunkSize < MinChunkSize:
+		return fmt.Errorf("%w: chunk size must be at least %d bytes, got %d",
+			ErrInvalid, int64(MinChunkSize), m.ChunkSize)
+	case m.ChunkSize > MaxChunkSize:
+		return fmt.Errorf("%w: chunk size must be at most %d bytes, got %d",
+			ErrInvalid, int64(MaxChunkSize), m.ChunkSize)
+	}
+	return nil
+}
+
+// MultipartPart is one uploaded part of a multipart upload. SHA256 is the
+// integrity hash; MD5 feeds the composite ETag.
+type MultipartPart struct {
+	UploadID   string
+	PartNumber int
+
+	Size   int64
+	ETag   string
+	SHA256 string
+	MD5    string
+
+	RemoteID string
+
+	CreatedAt time.Time
+}
+
+func (p MultipartPart) Validate() error {
+	switch {
+	case p.UploadID == "":
+		return fmt.Errorf("%w: part must belong to an upload", ErrInvalid)
+	case p.PartNumber < 1:
+		return fmt.Errorf("%w: part number must be at least 1, got %d", ErrInvalid, p.PartNumber)
+	case p.Size < 0:
+		return fmt.Errorf("%w: part size must not be negative, got %d", ErrInvalid, p.Size)
+	case p.ETag == "":
+		return fmt.Errorf("%w: part must record an ETag", ErrInvalid)
+	case p.SHA256 == "":
+		return fmt.Errorf("%w: part must record a SHA-256", ErrInvalid)
+	case p.MD5 == "":
+		return fmt.Errorf("%w: part must record an MD5", ErrInvalid)
+	case p.RemoteID == "":
+		return fmt.Errorf("%w: part must record the remote object id", ErrInvalid)
 	}
 	return nil
 }

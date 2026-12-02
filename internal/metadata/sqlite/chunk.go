@@ -7,23 +7,23 @@ import (
 	"github.com/VibolSovichea/distributed-drive/internal/metadata"
 )
 
-const chunkColumns = `id, file_id, stripe_index, chunk_index, node_id, remote_file_id,
-	size, hash, chunk_type, created_at`
+const chunkColumns = `id, file_id, segment_index, stripe_index, chunk_index, node_id,
+	remote_file_id, size, shard_len, hash, chunk_type, created_at`
 
 const (
 	insertChunkSQL = `INSERT INTO chunks (` + chunkColumns + `)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	getFileChunksSQL = `SELECT ` + chunkColumns + ` FROM chunks
 		WHERE file_id = ?
-		ORDER BY stripe_index ASC, chunk_index ASC`
+		ORDER BY segment_index ASC, stripe_index ASC, chunk_index ASC`
 
 	getNodeChunksSQL = `SELECT ` + chunkColumns + ` FROM chunks
 		WHERE node_id = ?
-		ORDER BY file_id ASC, stripe_index ASC, chunk_index ASC`
+		ORDER BY file_id ASC, segment_index ASC, stripe_index ASC, chunk_index ASC`
 
 	replaceChunkSQL = `UPDATE chunks
-		SET node_id = ?, remote_file_id = ?, size = ?, hash = ?, created_at = ?
+		SET node_id = ?, remote_file_id = ?, size = ?, shard_len = ?, hash = ?, created_at = ?
 		WHERE id = ?`
 
 	deleteFileChunksSQL = `DELETE FROM chunks WHERE file_id = ?`
@@ -53,9 +53,10 @@ func (s *Store) CreateChunks(ctx context.Context, chunks []metadata.Chunk) error
 	return s.inTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, chunk := range chunks {
 			_, err := tx.ExecContext(ctx, insertChunkSQL,
-				chunk.ID, chunk.FileID, chunk.StripeIndex, chunk.Index, chunk.NodeID,
-				chunk.RemoteFileID, chunk.Size, chunk.Hash,
-				string(chunk.ChunkType), chunk.CreatedAt.UnixNano(),
+				chunk.ID, chunk.FileID, chunk.SegmentIndex, chunk.StripeIndex,
+				chunk.Index, chunk.NodeID, chunk.RemoteFileID, chunk.Size,
+				shardLen(chunk), chunk.Hash, string(chunk.ChunkType),
+				chunk.CreatedAt.UnixNano(),
 			)
 			if err != nil {
 				return classify("create chunk", err)
@@ -76,18 +77,7 @@ func (s *Store) GetFileChunks(ctx context.Context, fileID string) ([]metadata.Ch
 	}
 	defer func() { _ = rows.Close() }()
 
-	chunks := make([]metadata.Chunk, 0)
-	for rows.Next() {
-		chunk, err := scanChunk(rows)
-		if err != nil {
-			return nil, classify("get file chunks", err)
-		}
-		chunks = append(chunks, chunk)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, classify("get file chunks", err)
-	}
-	return chunks, nil
+	return s.collectChunks(rows, "get file chunks")
 }
 
 func (s *Store) GetNodeChunks(ctx context.Context, nodeID string) ([]metadata.Chunk, error) {
@@ -101,16 +91,20 @@ func (s *Store) GetNodeChunks(ctx context.Context, nodeID string) ([]metadata.Ch
 	}
 	defer func() { _ = rows.Close() }()
 
+	return s.collectChunks(rows, "get node chunks")
+}
+
+func (s *Store) collectChunks(rows *sql.Rows, op string) ([]metadata.Chunk, error) {
 	chunks := make([]metadata.Chunk, 0)
 	for rows.Next() {
 		chunk, err := scanChunk(rows)
 		if err != nil {
-			return nil, classify("get node chunks", err)
+			return nil, classify(op, err)
 		}
 		chunks = append(chunks, chunk)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, classify("get node chunks", err)
+		return nil, classify(op, err)
 	}
 	return chunks, nil
 }
@@ -124,7 +118,7 @@ func (s *Store) ReplaceChunk(ctx context.Context, chunk metadata.Chunk) error {
 	}
 
 	res, err := s.exec(ctx, "replace chunk", replaceChunkSQL,
-		chunk.NodeID, chunk.RemoteFileID, chunk.Size, chunk.Hash,
+		chunk.NodeID, chunk.RemoteFileID, chunk.Size, shardLen(chunk), chunk.Hash,
 		chunk.CreatedAt.UnixNano(), chunk.ID,
 	)
 	if err != nil {
@@ -167,6 +161,15 @@ func (s *Store) CountFileChunks(ctx context.Context, fileID string) (int, int, e
 	return data, parity, nil
 }
 
+// shardLen falls back to the true size for callers that do not set an explicit
+// on-disk length, which keeps pre-ADR-03 records and tests correct.
+func shardLen(chunk metadata.Chunk) int64 {
+	if chunk.ShardLen > 0 {
+		return chunk.ShardLen
+	}
+	return chunk.Size
+}
+
 func scanChunk(row scanner) (metadata.Chunk, error) {
 	var (
 		chunk     metadata.Chunk
@@ -175,8 +178,9 @@ func scanChunk(row scanner) (metadata.Chunk, error) {
 	)
 
 	if err := row.Scan(
-		&chunk.ID, &chunk.FileID, &chunk.StripeIndex, &chunk.Index, &chunk.NodeID,
-		&chunk.RemoteFileID, &chunk.Size, &chunk.Hash, &chunkType, &createdAt,
+		&chunk.ID, &chunk.FileID, &chunk.SegmentIndex, &chunk.StripeIndex,
+		&chunk.Index, &chunk.NodeID, &chunk.RemoteFileID, &chunk.Size,
+		&chunk.ShardLen, &chunk.Hash, &chunkType, &createdAt,
 	); err != nil {
 		return metadata.Chunk{}, err
 	}
